@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import time
+import aiohttp
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from fastapi import FastAPI, HTTPException, Request
@@ -11,6 +12,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = int(os.environ["CHANNEL_ID"])
 MINIAPP_URL = os.environ.get("MINIAPP_URL", "https://chutzpahsys.vercel.app")
 DB_PATH = os.environ.get("DB_PATH", "/data/subs.db")
+LAVA_API_KEY = os.environ.get("LAVA_API_KEY", "").strip()
 ALLOWED_SECRETS = {
     s.strip() for s in os.environ.get("LAVA_WEBHOOK_SECRET", "").split(",") if s.strip()
 }
@@ -33,8 +35,36 @@ def init_db():
             notified_2d INTEGER DEFAULT 0
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS invoices (
+            contract_id TEXT PRIMARY KEY,
+            tg_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        )
+    """)
     conn.commit()
     conn.close()
+
+
+def save_invoice(contract_id: str, tg_id: int):
+    conn = get_conn()
+    conn.execute(
+        "INSERT OR REPLACE INTO invoices (contract_id, tg_id, created_at) VALUES (?, ?, ?)",
+        (contract_id, tg_id, int(time.time())),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_tg_id_by_contract(contract_id: str) -> int:
+    if not contract_id:
+        return 0
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT tg_id FROM invoices WHERE contract_id = ?", (contract_id,)
+    ).fetchone()
+    conn.close()
+    return int(row[0]) if row else 0
 
 
 def grant_access(tg_id: int, days: int):
@@ -61,9 +91,61 @@ async def lava_webhook_check():
     return {"status": "ok", "webhook": "ready"}
 
 
+@app.post("/create-invoice")
+async def create_invoice(request: Request):
+    if not LAVA_API_KEY:
+        raise HTTPException(status_code=500, detail="LAVA_API_KEY is not set")
+
+    body = await request.json()
+    tg_id = int(body.get("tg_id", 0))
+    email = str(body.get("email", "")).strip()
+    offer_id = str(body.get("offerId", "")).strip()
+    currency = str(body.get("currency", "EUR")).strip().upper()
+
+    if not tg_id or not email or not offer_id:
+        raise HTTPException(status_code=400, detail="tg_id, email, and offerId are required")
+
+    payload = {
+        "email": email,
+        "offerId": offer_id,
+        "currency": currency,
+    }
+    if "amount" in body:
+        payload["amount"] = body["amount"]
+    if "paymentProvider" in body:
+        payload["paymentProvider"] = body["paymentProvider"]
+    if "successful_return_url" in body:
+        payload["successful_return_url"] = body["successful_return_url"]
+    if "failure_return_url" in body:
+        payload["failure_return_url"] = body["failure_return_url"]
+    if "cancel_return_url" in body:
+        payload["cancel_return_url"] = body["cancel_return_url"]
+
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "X-Api-Key": LAVA_API_KEY,
+    }
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(
+            "https://gate.lava.top/api/v3/invoice",
+            json=payload,
+            headers=headers,
+        ) as resp:
+            data = await resp.json()
+            if resp.status >= 400:
+                raise HTTPException(status_code=resp.status, detail=data)
+
+    contract_id = str(data.get("id") or data.get("contractId") or "")
+    if contract_id:
+        save_invoice(contract_id, tg_id)
+
+    return data
+
+
 @app.post("/lava-webhook")
 async def lava_webhook(request: Request):
-    # Проверка ключа из заголовка X-Api-Key
     if ALLOWED_SECRETS:
         api_key = request.headers.get("X-Api-Key", "").strip()
         if api_key not in ALLOWED_SECRETS:
@@ -73,7 +155,6 @@ async def lava_webhook(request: Request):
     data = await request.json()
     print("[WEBHOOK] Incoming payload:", json.dumps(data, ensure_ascii=False))
 
-    # Определяем тип события (camelCase для payment.*/subscription.*, snake_case для refund/chargeback)
     event_type = str(data.get("eventType") or data.get("event_type") or "").lower()
     status = str(data.get("status", "")).lower()
 
@@ -83,8 +164,10 @@ async def lava_webhook(request: Request):
     )
 
     if is_paid:
+        contract_id = str(data.get("contractId") or data.get("invoiceId") or "")
         raw_tg_id = (
-            data.get("tg_id")
+            get_tg_id_by_contract(contract_id)
+            or data.get("tg_id")
             or (data.get("custom_fields") or {}).get("tg_id")
             or (data.get("metadata") or {}).get("tg_id")
             or 0
@@ -92,7 +175,6 @@ async def lava_webhook(request: Request):
         tg_id = int(raw_tg_id)
         amount = float(data.get("amount") or (data.get("data") or {}).get("amount") or 0)
 
-        # Маппинг под твои тарифы: 5000 / 12000 / 20000 (и эквиваленты в валюте)
         if amount >= 18000 or (0 < amount < 300 and amount >= 200):
             days = 180
         elif amount >= 10000 or (0 < amount < 200 and amount >= 120):
@@ -114,10 +196,9 @@ async def lava_webhook(request: Request):
         else:
             print(
                 f"[WEBHOOK] Paid event without tg_id! "
-                f"contractId={data.get('contractId')}, buyer={data.get('buyer')}"
+                f"contractId={contract_id}, buyer={data.get('buyer')}"
             )
 
-    # Всегда возвращаем 200 OK на любые события, чтобы Lava.top не слал 20 повторов
     return {"ok": True}
 
 
@@ -132,7 +213,6 @@ async def check_subscriptions():
             ]
         )
 
-        # Уведомление за 2 дня (48 часов = 172800 сек)
         soon = conn.execute(
             "SELECT tg_id FROM users WHERE expires_at > ? AND expires_at <= ? AND notified_2d = 0",
             (now, now + 172800),
@@ -150,7 +230,6 @@ async def check_subscriptions():
                 pass
             conn.execute("UPDATE users SET notified_2d = 1 WHERE tg_id = ?", (tg_id,))
 
-        # Кик при истечении срока (сразу разбаниваем, чтобы мог вернуться после оплаты)
         expired = conn.execute(
             "SELECT tg_id FROM users WHERE expires_at <= ?",
             (now,),
@@ -179,3 +258,4 @@ async def check_subscriptions():
 async def on_startup():
     init_db()
     asyncio.create_task(check_subscriptions())
+

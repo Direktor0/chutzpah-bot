@@ -7,18 +7,28 @@ import aiohttp
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = int(os.environ["CHANNEL_ID"])
 MINIAPP_URL = os.environ.get("MINIAPP_URL", "https://chutzpahsys.vercel.app")
 DB_PATH = os.environ.get("DB_PATH", "/data/subs.db")
 LAVA_API_KEY = os.environ.get("LAVA_API_KEY", "").strip()
+ADMIN_TG_ID = int(os.environ["ADMIN_TG_ID"]) if os.environ.get("ADMIN_TG_ID", "").strip().isdigit() else 0
 ALLOWED_SECRETS = {
     s.strip() for s in os.environ.get("LAVA_WEBHOOK_SECRET", "").split(",") if s.strip()
 }
 
 bot = Bot(token=BOT_TOKEN)
 app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 def get_conn():
@@ -42,8 +52,28 @@ def init_db():
             created_at INTEGER NOT NULL
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT,
+            event_name TEXT,
+            tg_id INTEGER,
+            username TEXT,
+            payload_json TEXT,
+            created_at INTEGER
+        )
+    """)
     conn.commit()
     conn.close()
+
+
+async def notify_admin(text: str):
+    if not ADMIN_TG_ID:
+        return
+    try:
+        await bot.send_message(ADMIN_TG_ID, text)
+    except Exception as e:
+        print(f"[ADMIN_NOTIFY] Failed: {e}")
 
 
 def save_invoice(contract_id: str, tg_id: int):
@@ -91,6 +121,50 @@ async def lava_webhook_check():
     return {"status": "ok", "webhook": "ready"}
 
 
+@app.post("/track")
+async def track_event(request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
+    event_name = str(data.get("event") or "unknown")
+    session_id = str(data.get("session_id") or "")
+    user = data.get("user") or {}
+    tg_id = int(user.get("tg_id") or 0)
+    username = user.get("username") or ""
+    first_name = user.get("first_name") or ""
+
+    conn = get_conn()
+    conn.execute(
+        "INSERT INTO events (session_id, event_name, tg_id, username, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (session_id, event_name, tg_id, username, json.dumps(data, ensure_ascii=False), int(time.time())),
+    )
+    conn.commit()
+    conn.close()
+
+    who = f"@{username}" if username else (first_name or "anon")
+    who_full = f"{who} ({tg_id})" if tg_id else who
+
+    if event_name == "site_entry":
+        msg = f"[хуцпа.sys] Вход на сайт: {who_full}"
+    elif event_name == "plan_selected":
+        plan = data.get("plan_name") or data.get("plan_id") or "?"
+        rub = data.get("price_rub", "")
+        msg = f"[хуцпа.sys] Выбор тарифа: {who_full} -> {plan} ({rub} ₽)"
+    elif event_name == "payment_initiated":
+        plan = data.get("plan_name") or data.get("plan_id") or "?"
+        method = data.get("method") or "?"
+        rub = data.get("price_rub", "")
+        msg = f"[хуцпа.sys] Клик оплаты: {who_full} -> {plan}, {method}, {rub} ₽"
+    else:
+        msg = f"[хуцпа.sys] Событие {event_name}: {who_full}"
+
+    print("[TRACK]", msg)
+    await notify_admin(msg)
+    return {"ok": True}
+
+
 @app.post("/create-invoice")
 async def create_invoice(request: Request):
     if not LAVA_API_KEY:
@@ -110,16 +184,9 @@ async def create_invoice(request: Request):
         "offerId": offer_id,
         "currency": currency,
     }
-    if "amount" in body:
-        payload["amount"] = body["amount"]
-    if "paymentProvider" in body:
-        payload["paymentProvider"] = body["paymentProvider"]
-    if "successful_return_url" in body:
-        payload["successful_return_url"] = body["successful_return_url"]
-    if "failure_return_url" in body:
-        payload["failure_return_url"] = body["failure_return_url"]
-    if "cancel_return_url" in body:
-        payload["cancel_return_url"] = body["cancel_return_url"]
+    for key in ("amount", "paymentProvider", "successful_return_url", "failure_return_url", "cancel_return_url"):
+        if key in body:
+            payload[key] = body[key]
 
     headers = {
         "Accept": "application/json",
@@ -174,6 +241,7 @@ async def lava_webhook(request: Request):
         )
         tg_id = int(raw_tg_id)
         amount = float(data.get("amount") or (data.get("data") or {}).get("amount") or 0)
+        buyer = data.get("buyer") or ""
 
         if amount >= 18000 or (0 < amount < 300 and amount >= 200):
             days = 180
@@ -190,13 +258,19 @@ async def lava_webhook(request: Request):
             )
             await bot.send_message(
                 tg_id,
-                f"Доступ к chutzpah.sys активирован на {days} дн.\n"
+                f"Доступ к хуцпа.sys активирован на {days} дн.\n"
                 f"Ссылка для входа (одноразовая): {invite.invite_link}",
+            )
+            await notify_admin(
+                f"[хуцпа.sys] ОПЛАТА: tg_id={tg_id}, {amount} ({days} дн.), contract={contract_id}"
             )
         else:
             print(
                 f"[WEBHOOK] Paid event without tg_id! "
-                f"contractId={contract_id}, buyer={data.get('buyer')}"
+                f"contractId={contract_id}, buyer={buyer}, amount={amount}"
+            )
+            await notify_admin(
+                f"[хуцпа.sys] ОПЛАТА БЕЗ tg_id: amount={amount}, buyer={buyer}, contract={contract_id}"
             )
 
     return {"ok": True}
@@ -222,7 +296,7 @@ async def check_subscriptions():
             try:
                 await bot.send_message(
                     tg_id,
-                    "До конца подписки на chutzpah.sys осталось меньше 2 дней.\n"
+                    "До конца подписки на хуцпа.sys осталось меньше 2 дней.\n"
                     "Продли доступ, чтобы не вылететь из канала:",
                     reply_markup=kb,
                 )
@@ -241,7 +315,7 @@ async def check_subscriptions():
                 await bot.unban_chat_member(chat_id=CHANNEL_ID, user_id=tg_id)
                 await bot.send_message(
                     tg_id,
-                    "Срок подписки на chutzpah.sys истёк.\n"
+                    "Срок подписки на хуцпа.sys истёк.\n"
                     "Оформи новый период, чтобы вернуться:",
                     reply_markup=kb,
                 )

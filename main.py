@@ -63,8 +63,22 @@ def init_db():
             created_at INTEGER
         )
     """)
+    seed_manual_users(conn)
     conn.commit()
     conn.close()
+
+
+def seed_manual_users(conn: sqlite3.Connection):
+    # Ручная выдача: вошёл 25.12.2026 на 30 дней (до 24.01.2027 00:00 МСК).
+    # Повторный запуск не укорачивает продлённую подписку и не возвращает истёкшую.
+    tg_id, expires_at = 1487531347, 1800738000
+    if expires_at > time.time():
+        conn.execute(
+            "INSERT INTO users (tg_id, expires_at) VALUES (?, ?) "
+            "ON CONFLICT(tg_id) DO UPDATE SET expires_at = excluded.expires_at, notified_2d = 0 "
+            "WHERE excluded.expires_at > users.expires_at",
+            (tg_id, expires_at),
+        )
 
 
 async def notify_admin(text: str):
@@ -119,6 +133,17 @@ async def health():
 @app.get("/lava-webhook")
 async def lava_webhook_check():
     return {"status": "ok", "webhook": "ready"}
+
+
+@app.post("/payment-success")
+async def payment_success_cmd(request: Request):
+    data = await request.json()
+    user = str(data.get("user") or data.get("tg_id") or data.get("buyer") or "unknown")
+    plan = str(data.get("plan") or data.get("amount") or "")
+    msg = f"✅ /paid {user} {plan}".strip()
+    print("[PAID_CMD]", msg)
+    await notify_admin(msg)
+    return {"ok": True}
 
 
 @app.post("/track")
@@ -249,6 +274,8 @@ async def lava_webhook(request: Request):
             days = 90
         else:
             days = 30
+
+        await notify_admin(f"✅ /paid {tg_id or buyer} {amount} ({days}d)")
 
         if tg_id:
             grant_access(tg_id, days)
